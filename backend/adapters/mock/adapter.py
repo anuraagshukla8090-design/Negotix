@@ -11,8 +11,10 @@ import logging
 from datetime import datetime
 
 from ..base import BaseAdapter, ProductNotFoundError, UserNotFoundError, OrderCreationError, NegotiationDisabledError
-from schemas.internal import Product, UserContext, PricingRules
+from schemas.internal import Product, UserContext
 from .db import PRODUCTS, USERS
+from core.merchant_config import load_product_config
+from core.pricing_validator import effective_floor
 
 logger = logging.getLogger(__name__)
 
@@ -31,8 +33,13 @@ class MockAdapter(BaseAdapter):
         if product is None:
             raise ProductNotFoundError(product_id)
 
-        # Load per-product config from Redis (same key as Shopify adapter)
-        config = await self._get_product_config(product_id)
+        # Per-product config set in the merchant dashboard. The mock store is
+        # single-tenant, so it reads the default dev merchant's config.
+        config = await load_product_config(
+            "demo_merchant", product_id,
+            max_discount_pct = product.pricing.max_discount_pct,
+            max_rounds       = product.pricing.max_rounds,
+        )
 
         # Enforce negotiation toggle
         if not config["negotiation_enabled"]:
@@ -68,9 +75,10 @@ class MockAdapter(BaseAdapter):
         session_id: str,
     ) -> str:
         """Simulate order creation. Returns a mock confirmation code."""
-        # Validate price is still within bounds (double-check)
-        floor = product.pricing.absolute_min_price
-        if final_price < floor:
+        # Validate price is still within bounds (double-check). Uses the same
+        # loyalty-aware floor as the engine, so loyalty deals aren't rejected here.
+        floor, _ = effective_floor(product.pricing, user.loyalty.loyalty_discount_boost_pct)
+        if final_price < floor - 0.005:
             raise OrderCreationError(
                 f"Price ${final_price:.2f} is below minimum ${floor:.2f}"
             )
@@ -101,35 +109,3 @@ class MockAdapter(BaseAdapter):
 
     def get_order(self, confirmation_code: str) -> dict | None:
         return _confirmed_orders.get(confirmation_code)
-
-    # ── Private helpers ───────────────────────────────────────────────────────
-
-    async def _get_product_config(self, product_id: str) -> dict:
-        """
-        Load per-product negotiation config from Redis.
-        Falls back to defaults if Redis is unavailable or key not set.
-        Uses 'default' as the merchant_id since mock is single-tenant.
-        """
-        defaults = {
-            "max_discount_pct":    20.0,
-            "negotiation_enabled": True,
-            "max_rounds":          4,
-        }
-        try:
-            from core.session_store import get_store
-            import json
-            store = get_store()
-            if store._client is None:
-                return defaults
-            # Use 'demo_merchant' to match the default dev API key → merchant_id mapping
-            merchant_id = "demo_merchant"
-            key = f"merchant:config:{merchant_id}:product:{product_id}"
-            raw = await store._client.get(key)
-            if raw:
-                saved = json.loads(raw)
-                defaults["max_discount_pct"]    = float(saved.get("max_discount_pct",    defaults["max_discount_pct"]))
-                defaults["negotiation_enabled"] = bool(saved.get("negotiation_enabled",  defaults["negotiation_enabled"]))
-                defaults["max_rounds"]           = int(saved.get("max_rounds",            defaults["max_rounds"]))
-        except Exception:
-            pass
-        return defaults

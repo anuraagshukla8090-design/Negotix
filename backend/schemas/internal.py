@@ -203,6 +203,8 @@ class NegotiationSession(BaseModel):
     round_count:        int              = 0      # How many counter-rounds have happened
     history:            list[ChatMessage] = Field(default_factory=list)
     deal_price:         float | None     = None  # Set only when state == ACCEPTED
+    lowball_count:      int              = 0     # Insulting offers so far; 3 → session ends
+    confirmation_code:  str | None       = None  # Set once the order is placed (idempotency)
     platform_metadata:  dict[str, Any]  = Field(default_factory=dict)
 
     def add_message(self, role: MessageRole, content: str, **meta: Any) -> None:

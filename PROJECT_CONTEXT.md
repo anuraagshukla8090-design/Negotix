@@ -9,7 +9,7 @@ The system is designed to be **platform-agnostic** — swap in a Shopify, WooCom
 - **Backend**: FastAPI (Python), Redis for session storage, LLM-agnostic (supports Anthropic Claude, OpenAI/OpenRouter, Ollama)
 - **Frontend**: React + Vite, two-column UI — product sidebar + chat window
 - **Entry point**: `backend/main.py` → run with `uvicorn main:app --reload` from `backend/`
-- **Frontend**: run with `npm run dev` from `frontend/`
+- **Frontend**: run with `npm run dev` from `frontend/` — `/demo` is the Engine Inspector
 
 ## Key Design Principle — Trust Boundary
 > **The LLM only generates language. The engine owns all pricing logic.**
@@ -26,8 +26,10 @@ backend/
     config.py                 ← All settings via pydantic-settings / .env
     llm_client.py             ← BaseLLMClient + Anthropic / OpenAI / Ollama implementations
     negotiation_engine.py     ← State machine: GREETING→OFFER→COUNTER→ACCEPTED/REJECTED
-    pricing_validator.py      ← All price math (counter-offer, floor, loyalty boost)
-    session_store.py          ← Redis-backed session persistence with sliding TTL
+    pricing_validator.py      ← All price math: effective_floor (single source), validate_offer, counter, parsing
+    session_store.py          ← Redis-backed session persistence with sliding TTL (memory fallback in dev)
+    memory_store.py           ← In-memory async Redis stand-in
+    merchant_config.py        ← Shared per-product/merchant config keys + loader
   schemas/
     internal.py               ← Canonical domain models (NegotiationSession, Product, UserContext, LoyaltyProfile)
     api.py                    ← Public API request/response models (ChatRequest, ChatResponse, etc.)
@@ -48,6 +50,7 @@ frontend/
     pages/
       StorePage.jsx           ← Product grid + user loyalty selector (demo panel)
       NegotiatePage.jsx       ← Two-column negotiation view
+      DemoPage.jsx            ← /demo Engine Inspector: chat + live engine trace (dev only)
     components/
       ChatWindow.jsx          ← Message list + input box
       PriceDisplay.jsx        ← Animated current price / discount display
@@ -83,17 +86,30 @@ frontend/
 3. Register in `main.py` lifespan: `registry.register(YourPlatformAdapter(...))`
 4. Pass `platform="yourplatform"` in API requests
 
-## Known Issues (as of May 2026)
-- Price regex in `pricing_validator.py` can over-match (e.g. shoe size "12" → treats as $12 offer)
-- OpenAI client in `llm_client.py` has an indentation bug in the constructor
-- Re-negotiating same product after a terminal session returns 409 instead of creating a new session
-- API base URL is hardcoded to `127.0.0.1:8000` in `frontend/src/api/client.js`
-- No Redis fallback — server crashes at startup if Redis is not running
-- No mobile-responsive layout in `NegotiatePage.jsx`
+## Resolved (Dec 2026)
+- Price parser: "size 12" / "I paid 300 last time…" no longer read as offers (context filters + closest-to-keyword wins)
+- Acceptable offer in the final round was answered with a LOWER "final price" → ACCEPT is now checked before the round limit
+- Counter-offer could go UP when the buyer raised their offer → ask is now monotonic
+- A buyer could pay more than the price already on the table → capped at the current ask
+- One lowball ended the session and reset the price to list → 3 strikes, price held
+- `/confirm-deal` (and the adapters) used the non-loyalty floor → rejected valid VIP deals; one `effective_floor()` is now used everywhere
+- `/confirm-deal` was not idempotent → double-click created two orders
+- Mock adapter overrode each product's own max discount / rounds with hard-coded defaults
+- First message containing an offer was ignored
+- Server crashed without Redis → in-memory fallback in development
+- Missing LLM key crashed the first chat → template replies in development (fail fast in production)
+- API base URL hardcoded; `vite.config` had no extension so the proxy never loaded
+- No mobile layout on the negotiate page
+- API tests failed (no X-API-Key) → rewritten as real end-to-end tests
+
+## Still open / ideas
+- Analytics events live in a capped Redis sorted set; a real store (Postgres) is Phase 3
+- Output guard checks prices only; promises like "free shipping" are prevented by prompt rules, not code
+- Shopify adapter is untested against a live store
 
 ## Environment Variables (.env in backend/)
 ```
-LLM_PROVIDER=openai          # anthropic | openai | ollama
+LLM_PROVIDER=openai          # anthropic | openai | openrouter | ollama | none
 LLM_MODEL=gpt-4o             # any model string for the chosen provider
 OPENAI_API_KEY=...
 ANTHROPIC_API_KEY=...

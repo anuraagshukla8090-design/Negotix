@@ -17,6 +17,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from core.config import settings
 from core.session_store import get_store
+from core.llm_client import get_llm_client
 from adapters.registry import get_registry
 from adapters.mock.adapter import MockAdapter
 from routers.chat import router as chat_router
@@ -46,6 +47,10 @@ async def lifespan(app: FastAPI):
     # 1. Connect to Redis
     store = get_store()
     await store.connect()
+
+    # 1b. Resolve the LLM now: production fails fast on a missing key;
+    #     development falls back to template replies with a warning.
+    get_llm_client()
 
     # 2. Register adapters
     registry = get_registry()
@@ -102,13 +107,21 @@ app.include_router(shopify_router)   # No /api/v1 prefix — OAuth URLs are top-
 # ── Health ────────────────────────────────────────────────────────────────────
 
 @app.get("/health", tags=["system"])
+@app.get("/api/v1/health", tags=["system"], include_in_schema=False)
 async def health():
     registry = get_registry()
+    llm_on   = get_llm_client() is not None
     return {
         "status":    "ok",
         "version":   "1.0.0",
+        "env":       settings.app_env,
         "platforms": registry.list_platforms(),
-        "llm":       {"provider": settings.llm_provider, "model": settings.llm_model},
+        "store":     get_store().backend,                 # "redis" | "memory"
+        "llm": {
+            "mode":     "llm" if llm_on else "template",
+            "provider": settings.llm_provider,
+            "model":    settings.llm_model if llm_on else None,
+        },
     }
 
 

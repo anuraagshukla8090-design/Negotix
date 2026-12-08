@@ -6,6 +6,9 @@ Rules:
 2. Every price decision goes through validate_offer() before being committed.
 3. compute_counter_offer() generates the next price deterministically.
 4. loyalty_boost_pct comes from LoyaltyProfile (validated there) — never from LLM.
+5. effective_floor() is the ONE place the (loyalty-adjusted) floor is computed.
+   validate_offer, compute_counter_offer, /confirm-deal and the adapters all
+   call it, so they can never disagree about what the lowest legal price is.
 
 The LLM only receives the APPROVED price AFTER validation, to include in its reply.
 """
@@ -14,6 +17,7 @@ import logging
 import math
 import re
 from dataclasses import dataclass
+
 from enum import Enum
 
 from schemas.internal import PricingRules
@@ -36,86 +40,129 @@ class ValidationResult:
     discount_pct:    float
     message_hint:    str                # Passed to LLM as context (not shown to user)
     loyalty_applied: bool = False       # Whether loyalty boost changed the outcome
+    floor:           float = 0.0        # Effective floor used (for dev-mode tracing only)
 
+
+# ── Floor ─────────────────────────────────────────────────────────────────────
+
+# Loyalty can never push the total discount past this, whatever the tier.
+_MAX_TOTAL_DISCOUNT_PCT = 45.0
+# Loyalty can never push the price below cost + this margin.
+_MIN_MARGIN_OVER_COST   = 1.05
+
+
+def effective_floor(rules: PricingRules, loyalty_boost_pct: float = 0.0) -> tuple[float, bool]:
+    """
+    The lowest price the engine may ever agree to for this buyer.
+
+    Returns (floor, loyalty_applied).
+
+    - Without loyalty: rules.absolute_min_price (max of min_price and max-discount floor).
+    - With loyalty: the max-discount floor is relaxed by loyalty_boost_pct, but the
+      result is still bounded by three hard guardrails:
+        * merchant's explicit min_price ("absolute minimum we'll accept")
+        * cost_price + 5% (never sell at a loss because of loyalty)
+        * a 45% total-discount cap
+      Loyalty can only LOWER the floor, never raise it.
+    """
+    base_floor = rules.absolute_min_price
+    if loyalty_boost_pct <= 0:
+        return base_floor, False
+
+    boosted_max_disc = min(rules.max_discount_pct + loyalty_boost_pct, _MAX_TOTAL_DISCOUNT_PCT)
+    discount_floor   = rules.list_price * (1 - boosted_max_disc / 100)
+    loyalty_floor    = max(
+        discount_floor,
+        rules.cost_price * _MIN_MARGIN_OVER_COST,
+        rules.min_price,
+    )
+    floor = min(base_floor, loyalty_floor)
+    return floor, floor < base_floor
+
+
+# ── Offer validation ──────────────────────────────────────────────────────────
 
 def validate_offer(
     offered_price:      float,
     rules:              PricingRules,
     round_count:        int,
     loyalty_boost_pct:  float = 0.0,
+    current_ask:        float | None = None,
 ) -> ValidationResult:
     """
     Evaluate a buyer's offered price against pricing rules.
 
-    loyalty_boost_pct:
-        Extra discount % unlocked by customer loyalty tier/purchase history.
-        Sourced from LoyaltyProfile.loyalty_discount_boost_pct — validated there,
-        NEVER set or influenced by the LLM.
+    current_ask:
+        The price the seller currently has on the table (defaults to list price).
+        Used to guarantee two buyer-facing invariants:
+          * the seller's ask never goes UP between rounds
+          * a buyer is never charged more than a price we already offered them
 
-    How loyalty affects pricing:
-        - Boosts the maximum allowed discount (more room to negotiate)
-        - Lowers the effective price floor for loyal customers
-        - Hard floor: never below cost_price + 5% (to preserve minimum margin)
-        - Loyalty can only LOWER the floor, never raise it
+    Decision order (first match wins):
+        1. offer >= list price              → ABOVE_LIST (sell at list)
+        2. offer >= floor                   → ACCEPT     (at min(offer, current_ask))
+        3. rounds exhausted                 → ALREADY_BEST (final offer = floor)
+        4. offer >= 60% of floor            → COUNTER
+        5. otherwise                        → REJECT_HARD (hold current ask)
+
+    Note: ACCEPT is checked BEFORE the round limit. Otherwise a buyer who makes a
+    perfectly acceptable offer in the final round would be told "our best price
+    is <floor>" — a price LOWER than they offered. That's lost revenue.
     """
-    base_floor = rules.absolute_min_price
+    ask = rules.list_price if current_ask is None else min(current_ask, rules.list_price)
+    floor, loyalty_applied = effective_floor(rules, loyalty_boost_pct)
 
-    # Compute loyalty-adjusted floor
-    if loyalty_boost_pct > 0:
-        boosted_max_disc  = min(rules.max_discount_pct + loyalty_boost_pct, 45.0)
-        discount_floor    = rules.list_price * (1 - boosted_max_disc / 100)
-        hard_cost_floor   = rules.cost_price * 1.05   # never below cost + 5%
-        loyalty_floor     = max(discount_floor, hard_cost_floor)
-        floor             = min(base_floor, loyalty_floor)   # loyalty can only lower
-        loyalty_applied   = floor < base_floor
-    else:
-        floor           = base_floor
-        loyalty_applied = False
-
-    # Edge: buyer offers more than list price
+    # 1. Buyer offers list price or more
     if offered_price >= rules.list_price:
         return ValidationResult(
             verdict          = OfferVerdict.ABOVE_LIST,
-            validated_price  = rules.list_price,
-            discount_pct     = 0.0,
+            validated_price  = ask,
+            discount_pct     = _discount_pct(ask, rules.list_price),
             loyalty_applied  = False,
-            message_hint     = "Buyer offered full price or above. Accept graciously.",
-        )
-
-    # Edge: rounds exhausted → no more negotiation
-    if round_count >= rules.max_rounds:
-        disc = _discount_pct(floor, rules.list_price)
-        return ValidationResult(
-            verdict          = OfferVerdict.ALREADY_BEST,
-            validated_price  = floor,
-            discount_pct     = disc,
-            loyalty_applied  = loyalty_applied,
+            floor            = floor,
             message_hint     = (
-                f"Maximum negotiation rounds reached. "
-                f"Communicate that ${floor:.2f} is our absolute best price."
-                + (" You may mention this is a special loyalty price." if loyalty_applied else "")
+                f"Buyer offered full price or above. Accept graciously at ${ask:.2f}."
             ),
         )
 
-    # Offer at or above our (loyalty-adjusted) floor → accept
+    # 2. Offer at or above our (loyalty-adjusted) floor → deal
     if offered_price >= floor:
-        disc = _discount_pct(offered_price, rules.list_price)
+        price = round(min(offered_price, ask), 2)
+        disc  = _discount_pct(price, rules.list_price)
         return ValidationResult(
             verdict          = OfferVerdict.ACCEPT,
-            validated_price  = round(offered_price, 2),
+            validated_price  = price,
             discount_pct     = disc,
             loyalty_applied  = loyalty_applied,
+            floor            = floor,
             message_hint     = (
-                f"Offer of ${offered_price:.2f} meets our minimum. Accept the deal."
+                f"Offer meets our minimum. Accept the deal at ${price:.2f}."
                 + (" Acknowledge their loyalty briefly." if loyalty_applied else "")
             ),
         )
 
-    # Offer is below floor but not insulting (within 40% of floor)
+    # 3. Rounds exhausted → state our final price
+    if round_count >= rules.max_rounds:
+        final = _round_up_price(floor)
+        disc  = _discount_pct(final, rules.list_price)
+        return ValidationResult(
+            verdict          = OfferVerdict.ALREADY_BEST,
+            validated_price  = final,
+            discount_pct     = disc,
+            loyalty_applied  = loyalty_applied,
+            floor            = floor,
+            message_hint     = (
+                f"Maximum negotiation rounds reached. "
+                f"Communicate that ${final:.2f} is our absolute best price."
+                + (" You may mention this is a special loyalty price." if loyalty_applied else "")
+            ),
+        )
+
+    # 4. Below floor but not insulting (>= 60% of floor) → counter
     insult_threshold = floor * 0.60
     if offered_price >= insult_threshold:
         counter = compute_counter_offer(
-            offered_price, rules, round_count, loyalty_boost_pct
+            offered_price, rules, round_count, loyalty_boost_pct, current_ask=ask,
         )
         disc = _discount_pct(counter, rules.list_price)
         return ValidationResult(
@@ -123,6 +170,7 @@ def validate_offer(
             validated_price  = counter,
             discount_pct     = disc,
             loyalty_applied  = loyalty_applied,
+            floor            = floor,
             message_hint     = (
                 f"Offer too low. Counter with ${counter:.2f} "
                 f"({disc:.1f}% off list). Be friendly but firm."
@@ -130,15 +178,18 @@ def validate_offer(
             ),
         )
 
-    # Offer is insultingly low
+    # 5. Insultingly low → decline, but keep the price we already offered.
+    #    (Snapping back to list price would punish the buyer for one bad offer
+    #     and make the seller look inconsistent.)
     return ValidationResult(
         verdict          = OfferVerdict.REJECT_HARD,
-        validated_price  = rules.list_price,   # Reset to list price
-        discount_pct     = 0.0,
+        validated_price  = ask,
+        discount_pct     = _discount_pct(ask, rules.list_price),
         loyalty_applied  = False,
+        floor            = floor,
         message_hint     = (
-            f"Offer of ${offered_price:.2f} is far below our cost. "
-            "Politely decline and restate the list price."
+            f"Offer of ${offered_price:.2f} is far too low. Politely decline and "
+            f"restate that the current price is ${ask:.2f}."
         ),
     )
 
@@ -148,10 +199,11 @@ def compute_counter_offer(
     rules:             PricingRules,
     round_count:       int,
     loyalty_boost_pct: float = 0.0,
+    current_ask:       float | None = None,
 ) -> float:
     """
-    Deterministic counter-offer: meet somewhere between current ask and buyer's offer,
-    but never below the (loyalty-adjusted) floor.
+    Deterministic counter-offer: meet somewhere between list price and buyer's offer,
+    but never below the (loyalty-adjusted) floor and never ABOVE the current ask.
 
     Strategy: concession rate increases each round (engine gets more generous over time).
     Loyal customers get a slightly faster concession curve AND a lower floor.
@@ -164,35 +216,72 @@ def compute_counter_offer(
 
     Loyalty adds up to +5% concession rate per round (so VIPs get slightly faster deals).
     """
-    # Compute loyalty-adjusted floor (same logic as validate_offer)
-    if loyalty_boost_pct > 0:
-        boosted_max_disc = min(rules.max_discount_pct + loyalty_boost_pct, 45.0)
-        discount_floor   = rules.list_price * (1 - boosted_max_disc / 100)
-        hard_cost_floor  = rules.cost_price * 1.05
-        loyalty_floor    = max(discount_floor, hard_cost_floor)
-        floor            = min(rules.absolute_min_price, loyalty_floor)
-    else:
-        floor = rules.absolute_min_price
+    floor, _ = effective_floor(rules, loyalty_boost_pct)
+    ask      = rules.list_price if current_ask is None else min(current_ask, rules.list_price)
 
-    current_ask = rules.list_price
-    gap         = current_ask - buyer_offer
+    gap = rules.list_price - buyer_offer
 
-    # Base concession rates
     base_rates = [0.20, 0.35, 0.55, 0.75]
     base_rate  = base_rates[min(round_count, len(base_rates) - 1)]
 
-    # Loyalty adds a small speed bonus (max +5% per round)
     loyalty_rate_bonus = min(loyalty_boost_pct * 0.005, 0.05)
     rate = min(base_rate + loyalty_rate_bonus, 0.80)
 
-    counter = current_ask - (gap * rate)
-    counter = max(counter, floor)       # never go below floor (on raw value, before rounding)
-    counter = min(counter, current_ask)
+    counter = rules.list_price - (gap * rate)
+    # Monotonic: the seller's ask never goes back up. Without this, a buyer who
+    # RAISES their offer can receive a HIGHER counter than last round.
+    counter = min(counter, ask)
+    counter = max(counter, floor)
 
-    # Round AFTER enforcing floor so rounding never sneaks us below it
+    # Round to a friendly price, then re-enforce both bounds:
+    # never below the floor, never above the current ask.
     counter = _round_price(counter)
-    counter = max(counter, _round_price(floor))  # re-enforce after rounding
-    return counter
+    counter = max(counter, _round_up_price(floor))
+    counter = min(counter, ask)
+    return round(counter, 2)
+
+
+# ── Price extraction ──────────────────────────────────────────────────────────
+
+_NUM = r"\d{1,7}(?:\.\d{1,2})?"
+
+_INTENT_KEYWORDS = re.compile(
+    r"\b(offer|pay|take|accept|give|spend|budget|bid|settle|"
+    r"willing|how\s+about|what\s+about|looking\s+at|would\s+do|"
+    r"could\s+do|deal\s+at|go\s+for|try|propose)\b",
+    re.IGNORECASE,
+)
+
+# Words immediately BEFORE a number that mean "this is not a price".
+# e.g. "size 12", "qty: 3", "order #4521", "UK 9", "model 300"
+_PRE_NON_PRICE = re.compile(
+    r"\b(size|sz|qty|quantity|order|model|number|uk|eu|waist|inseam)\s*[:#]?\s*$|#\s*$",
+    re.IGNORECASE,
+)
+
+# Words immediately AFTER a number that mean "this is a quantity / measurement".
+_POST_NON_PRICE = re.compile(
+    r"^\s*(?:(?:inch(?:es)?|cm|mm|kg|lbs?|oz|pairs?|"
+    r"years?|yrs?|months?|days?|hours?|hrs?|weeks?|minutes?|mins?|"
+    r"pieces?|items?|units?|packs?|percent|times)\b|%)",
+    re.IGNORECASE,
+)
+
+_YEAR_RE = re.compile(r"^(19|20)\d{2}$")
+
+_PRICE_MIN = 5.0
+_PRICE_MAX = 10_000_000.0
+
+# How far (chars) a number may be from an intent keyword to be "anchored" by it.
+_KEYWORD_WINDOW = 60
+
+
+@dataclass
+class _Candidate:
+    value:      float
+    start:      int
+    end:        int
+    has_dollar: bool
 
 
 def extract_price_from_message(message: str) -> float | None:
@@ -200,120 +289,71 @@ def extract_price_from_message(message: str) -> float | None:
     Context-aware price extraction from a buyer's message.
     Returns the most plausible offered price, or None if no price is found.
 
-    Strategy — two passes, most specific wins:
-
-    Pass 1 — Anchored extraction (high confidence):
-      Numbers that appear with an explicit price signal:
-        - Preceded by a currency symbol: $150, £99, €200
-        - Within 4 tokens of a price-intent keyword:
-          offer / pay / accept / take / budget / give / spend /
-          how about / willing / looking at / would do / settle / bid
-
-    Pass 2 — Bare number fallback (lower confidence):
-      Numbers with no context signal, but filtered by:
-        - Minimum $5 (filters size 1-4, quantity 1-4)
-        - Not in year range 1900-2099
-        - Not immediately followed by unit words that indicate non-price context
-          (e.g. "12 inches", "3 years", "size 10", "2 pairs")
-
-    When multiple candidates exist, prefer the one with the strongest context
-    signal. Among equal-strength candidates, prefer the first mentioned
-    (the buyer's stated offer) rather than the largest.
+    1. Tokenise every number and drop ones that are clearly NOT prices:
+       out of range (< $5), preceded by "size/qty/order #/UK…", or followed by
+       a unit ("inches", "pairs", "years", "%"…). A "$" always wins: "$12" stays.
+    2. Keyword-anchored (highest confidence): numbers near an intent word
+       ("offer", "pay", "how about", "take"…). The number CLOSEST to a keyword
+       wins, with numbers AFTER the keyword preferred:
+         "I paid 300 last time, would you take 150?"  → 150
+         "I wear size 12, would you take 80?"          → 80
+    3. Currency-anchored: first "$<n>" in the message.
+    4. Bare-number fallback: first remaining number that isn't a year.
     """
-    # Normalise currency symbols and thousands separators
     cleaned = re.sub(r"[£€¥₹]", "$", message)
     cleaned = re.sub(r"(\d),(\d{3})", r"\1\2", cleaned)   # "$1,500" → "$1500"
 
-    # Number pattern: integer or decimal up to 7 digits
-    _NUM = r"\d{1,7}(?:\.\d{1,2})?"
+    candidates = _tokenise_numbers(cleaned)
+    if not candidates:
+        return None
 
-    # ── Pass 1: currency-symbol anchored ─────────────────────────────────────
-    # "$150" or "$ 150"
-    dollar_matches = re.findall(rf"\$\s*({_NUM})", cleaned)
-    anchored: list[float] = [float(v) for v in dollar_matches if _is_plausible_price(float(v))]
+    # ── Pass 1: keyword-anchored (closest to a keyword wins) ────────────────
+    best: tuple[float, int] | None = None   # (score, index)
+    for kw in _INTENT_KEYWORDS.finditer(cleaned):
+        for i, c in enumerate(candidates):
+            if c.start >= kw.end():                       # number after keyword
+                dist = c.start - kw.end()
+            elif c.end <= kw.start():                     # number before keyword
+                dist = (kw.start() - c.end) * 2           # penalise "before"
+            else:
+                continue
+            if dist > _KEYWORD_WINDOW:
+                continue
+            score = dist - (5 if c.has_dollar else 0)
+            if best is None or score < best[0]:
+                best = (score, i)
+    if best is not None:
+        return candidates[best[1]].value
 
-    # ── Pass 1b: intent-keyword anchored ─────────────────────────────────────
-    # Collect all (position, value) pairs for bare numbers
-    all_bare: list[tuple[int, float]] = []
-    for m in re.finditer(rf"\b({_NUM})\b", cleaned):
-        val = float(m.group(1))
-        if _is_plausible_price(val):
-            all_bare.append((m.start(), val))
+    # ── Pass 2: currency-anchored ───────────────────────────────────────────
+    for c in candidates:
+        if c.has_dollar:
+            return c.value
 
-    _INTENT_KEYWORDS = re.compile(
-        r"\b(offer|pay|take|accept|give|spend|budget|bid|settle|"
-        r"willing|how\s+about|what\s+about|looking\s+at|would\s+do|"
-        r"could\s+do|deal\s+at|go\s+for|try|propose)\b",
-        re.IGNORECASE,
-    )
-
-    keyword_anchored: list[float] = []
-    for kw_match in _INTENT_KEYWORDS.finditer(cleaned):
-        kw_pos = kw_match.start()
-        # Look for a number within ±60 characters of the keyword
-        for num_pos, val in all_bare:
-            if abs(num_pos - kw_pos) <= 60:
-                keyword_anchored.append(val)
-
-    # Merge Pass 1 candidates — prefer first-mentioned among equals
-    high_confidence = anchored + keyword_anchored
-    if high_confidence:
-        # Deduplicate while preserving first-occurrence order
-        seen: set[float] = set()
-        unique = [v for v in high_confidence if not (v in seen or seen.add(v))]  # type: ignore[func-returns-value]
-        return unique[0]  # first mentioned = buyer's actual offer
-
-    # ── Pass 2: bare number fallback ─────────────────────────────────────────
-    fallback = [val for _, val in all_bare if not _is_non_price_context(cleaned, val)]
-    if fallback:
-        return fallback[0]  # first mentioned, not largest
+    # ── Pass 3: bare-number fallback (skip years) ───────────────────────────
+    for c in candidates:
+        if not _YEAR_RE.match(f"{c.value:g}"):
+            return c.value
 
     return None
 
 
-# ── Price extraction helpers ──────────────────────────────────────────────────
+def _tokenise_numbers(text: str) -> list[_Candidate]:
+    out: list[_Candidate] = []
+    for m in re.finditer(rf"(\$\s*)?\b({_NUM})\b", text):
+        value      = float(m.group(2))
+        has_dollar = m.group(1) is not None
+        start, end = m.start(2), m.end(2)
 
-# Hard bounds: nothing below $5 or above $10,000,000 is a negotiation price
-_PRICE_MIN = 5.0
-_PRICE_MAX = 10_000_000.0
-
-# Year range — 1900–2099 are almost never prices
-_YEAR_RE = re.compile(r"\b(19|20)\d{2}\b")
-
-# Unit words that mark a number as a quantity / measurement, not a price
-_NON_PRICE_UNITS = re.compile(
-    r"\b(inch(?:es)?|cm|mm|kg|lb|lbs|oz|size|pair|pairs|"
-    r"year(?:s)?|month(?:s)?|day(?:s)?|hour(?:s)?|"
-    r"piece(?:s)?|item(?:s)?|unit(?:s)?|pack(?:s)?)\b",
-    re.IGNORECASE,
-)
-
-
-def _is_plausible_price(value: float) -> bool:
-    """True if the number could plausibly be a monetary price."""
-    return _PRICE_MIN <= value <= _PRICE_MAX
-
-
-def _is_non_price_context(text: str, value: float) -> bool:
-    """
-    True if this bare number looks like a year, size, or quantity rather than a price.
-    Checks the surrounding 30 characters for disqualifying signals.
-    """
-    # Years: 1900-2099
-    if _YEAR_RE.search(str(int(value))):
-        return True
-    # Small integers that are almost certainly sizes or counts
-    if value == int(value) and 1 <= value <= 20:
-        # Only exclude if there's no $ nearby
-        pattern = rf"\$\s*{int(value)}\b|\b{int(value)}\s*\$"
-        if not re.search(pattern, text):
-            # Check if a unit word appears within 30 chars after the number
-            idx = text.find(str(int(value)))
-            if idx >= 0:
-                window = text[idx:idx + 30]
-                if _NON_PRICE_UNITS.search(window):
-                    return True
-    return False
+        if not (_PRICE_MIN <= value <= _PRICE_MAX):
+            continue
+        if not has_dollar:
+            before = text[max(0, start - 15):start]
+            after  = text[end:end + 15]
+            if _PRE_NON_PRICE.search(before) or _POST_NON_PRICE.match(after):
+                continue
+        out.append(_Candidate(value, start, end, has_dollar))
+    return out
 
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
@@ -326,4 +366,9 @@ def _discount_pct(price: float, list_price: float) -> float:
 
 def _round_price(price: float) -> float:
     """Round to nearest $0.05 for human-friendly prices."""
-    return math.floor(price / 0.05 + 0.5) * 0.05
+    return round(math.floor(price / 0.05 + 0.5) * 0.05, 2)
+
+
+def _round_up_price(price: float) -> float:
+    """Round UP to the next $0.05 — used for floors so rounding never undercuts them."""
+    return round(math.ceil(round(price / 0.05, 6)) * 0.05, 2)

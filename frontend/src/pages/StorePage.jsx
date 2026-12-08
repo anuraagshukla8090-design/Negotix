@@ -6,24 +6,8 @@ import { motion } from 'framer-motion'
 import { useNavigate } from 'react-router-dom'
 import ProductCard from '../components/ProductCard'
 import { getProducts } from '../api/client'
+import { DEMO_USERS as MOCK_USERS, TIER_COLORS } from '../data/demoUsers'
 import React from 'react'
-
-const MOCK_USERS = [
-  { id: 'GUEST',   label: 'Guest',   tier: 'guest',   detail: 'New visitor' },
-  { id: 'USR-001', label: 'Jordan',  tier: 'regular', detail: '3 purchases' },
-  { id: 'USR-002', label: 'Priya',   tier: 'silver',  detail: '8 purchases · 3% boost' },
-  { id: 'USR-003', label: 'Marcus',  tier: 'gold',    detail: '17 purchases · 7% boost' },
-  { id: 'USR-004', label: 'Aisha',   tier: 'vip',     detail: '34 purchases · 11% boost' },
-  { id: 'USR-005', label: 'Tom',     tier: 'gold',    detail: 'Lapsed · welcome back' },
-]
-
-const TIER_COLORS = {
-  guest:   '#B8B0A4',
-  regular: '#7A7268',
-  silver:  '#6B7A8D',
-  gold:    '#C9A84C',
-  vip:     '#B85C38',
-}
 
 const CATEGORIES = ['all', 'shoes', 'jackets', 'bags']
 
@@ -82,6 +66,13 @@ export default function StorePage() {
         <p style={{ fontSize: 12, color: 'var(--ink-ghost)', fontStyle: 'italic' }}>
           Make an offer on anything
         </p>
+        <a href="/demo" style={{
+          marginLeft: 'auto', fontSize: 12, color: 'var(--ink-muted)',
+          textDecoration: 'none', border: '1px solid var(--cream-dark)',
+          padding: '5px 12px', borderRadius: 20,
+        }}>
+          Engine Inspector →
+        </a>
       </header>
 
       <div style={{ maxWidth: 1200, margin: '0 auto', padding: '0 32px' }}>

@@ -1,12 +1,14 @@
 /**
  * API client for the Negotiation Engine backend.
  * All calls go through axios with a shared base URL.
- * The Vite dev proxy forwards /api → http://localhost:8000
+ * Default base URL is relative ('/api/v1'): in dev the Vite proxy forwards it to
+ * http://localhost:8000 (see vite.config.js); in production serve the app and API
+ * from the same origin, or set VITE_API_URL.
  */
 import axios from 'axios'
 
 const http = axios.create({
-  baseURL: import.meta.env.VITE_API_URL ?? 'http://127.0.0.1:8000/api/v1',
+  baseURL: import.meta.env.VITE_API_URL ?? '/api/v1',
   headers: {
     'Content-Type': 'application/json',
     // API key is injected from the environment so it's never hardcoded.
@@ -127,4 +129,13 @@ export async function getRecentActivity(limit = 50) {
 export async function getAnalyticsSummary() {
   const { data } = await http.get('/merchant/analytics/summary')
   return data
-}
+}
+// ── System ────────────────────────────────────────────────────────────────────
+
+/**
+ * Backend health: which store (redis | memory) and LLM mode (llm | template) are active.
+ */
+export async function getHealth() {
+  const { data } = await http.get('/health')
+  return data
+}

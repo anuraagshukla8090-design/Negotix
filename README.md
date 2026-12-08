@@ -14,6 +14,9 @@ Negotiation Chatbot bridges the gap between conversational AI and rigid e-commer
 - **Loyalty-Tier Discounts**: Incorporates buyer profile tiers (GUEST, REGULAR, SILVER, GOLD, VIP) to dynamically adjust discount limits and shape the LLM's conversational warmth.
 - **Beautiful Two-Column UI**: A responsive interface displaying the product details/offer timeline side-by-side with an interactive chat window.
 - **Session Persistence**: Redis-backed session management with sliding Time-To-Live (TTL).
+- **Zero-Setup Dev Mode**: No Redis? Falls back to an in-memory store. No LLM key? Deterministic template replies. Clone, install, run.
+- **Engine Inspector (`/demo`)**: A live view of every turn — parsed offer, verdict, price ladder with the private floor — that makes the trust boundary visible.
+- **Output Guard**: If the LLM's reply quotes any price the engine didn't approve, the reply is discarded and a template is sent instead.
 
 ---
 
@@ -48,7 +51,7 @@ sequenceDiagram
 ### Backend
 - **Framework**: FastAPI (Python 3.10+)
 - **Session Storage**: Redis
-- **LLM Integrations**: Anthropic Claude, OpenAI (GPT-4o), Ollama (Local)
+- **LLM Integrations**: Anthropic Claude, OpenAI (GPT-4o), OpenRouter, Ollama (Local), or `none` (templates)
 - **Configuration**: Pydantic Settings
 
 ### Frontend
@@ -63,34 +66,31 @@ sequenceDiagram
 ```
 negotiation/
 ├── backend/
-│   ├── main.py                 # FastAPI application entrypoint
+│   ├── main.py                   # FastAPI app: lifespan, CORS, routers, /health
 │   ├── core/
-│   │   ├── config.py           # Configuration & environment variable loading
-│   │   ├── llm_client.py       # Base and concrete LLM client implementations
-│   │   ├── negotiation_engine.py # Core session state machine
-│   │   └── pricing_validator.py  # Offer parser and pricing rules
-│   ├── schemas/
-│   │   ├── internal.py         # Internal data representations
-│   │   └── api.py              # Request and response models
-│   ├── routers/
-│   │   ├── chat.py             # Chat and product query endpoints
-│   │   └── deals.py            # Deal confirmation and session utility endpoints
-│   └── adapters/
-│       ├── base.py             # Platform adapter base interface
-│       ├── registry.py         # Adapter registry manager
-│       └── mock/               # Mock adapter for catalog and test profiles
+│   │   ├── pricing_validator.py  # ALL price math: effective_floor, validate_offer, counter, price parsing
+│   │   ├── negotiation_engine.py # State machine + prompt building + output guard
+│   │   ├── llm_client.py         # Anthropic / OpenAI / OpenRouter / Ollama, or None (templates)
+│   │   ├── session_store.py      # Redis sessions with sliding TTL (in-memory fallback in dev)
+│   │   ├── memory_store.py       # Tiny async Redis stand-in used when Redis isn't running
+│   │   ├── merchant_config.py    # Per-product / per-merchant config keys, shared by API + adapters
+│   │   ├── auth.py               # X-API-Key → merchant (constant-time compare)
+│   │   └── config.py             # Settings from env / .env
+│   ├── schemas/                  # internal.py (domain models) · api.py (request/response)
+│   ├── routers/                  # chat · deals · merchant (dashboard API) · shopify_oauth
+│   ├── adapters/                 # base.py interface · registry · mock/ · shopify/
+│   ├── tests/                    # 66 tests, no network: unit + full API flows
+│   └── .env.example
 ├── frontend/
-│   ├── src/
-│   │   ├── api/
-│   │   │   └── client.js       # API client configuration
-│   │   ├── hooks/
-│   │   │   └── useNegotiation.js # Negotiation state state-machine
-│   │   ├── pages/
-│   │   │   ├── StorePage.jsx   # Catalog landing & tier picker
-│   │   │   └── NegotiatePage.jsx # Split-screen chat page
-│   │   └── components/         # Modular UI controls (Timeline, Badges, etc.)
-│   └── package.json
-└── README.md                   # This project guide
+│   ├── index.html · vite.config.js
+│   └── src/
+│       ├── main.jsx · App.jsx · global.css
+│       ├── api/client.js         # Axios wrapper (relative /api/v1 → Vite proxy)
+│       ├── hooks/useNegotiation.js
+│       ├── data/demoUsers.js     # Demo customers, one per loyalty tier
+│       ├── pages/                # StorePage · NegotiatePage · DemoPage (/demo) · WidgetPage · MerchantDashboard
+│       └── components/
+└── README.md
 ```
 
 ---
@@ -98,70 +98,38 @@ negotiation/
 ## ⚙️ Getting Started
 
 ### Prerequisites
-- **Python 3.10+**
-- **Node.js 18+**
-- **Redis Server** (running locally on port 6379, or config via `.env`)
+- **Python 3.10+** and **Node.js 18+**
+- Optional: **Redis** (otherwise an in-memory store is used in development)
+- Optional: an **LLM API key** (otherwise replies come from deterministic templates)
 
----
+### Backend
+```bash
+cd backend
+python -m venv venv
+.\venv\Scripts\activate          # macOS/Linux: source venv/bin/activate
+pip install -r requirements.txt
+copy .env.example .env            # macOS/Linux: cp .env.example .env  (edit to add an LLM key)
+uvicorn main:app --reload         # http://127.0.0.1:8000  ·  docs at /docs
+```
 
-### Backend Setup
+`GET /health` tells you which mode you're in: `"store": "redis" | "memory"` and `"llm": {"mode": "llm" | "template"}`.
 
-1. **Navigate to the backend directory**:
-   ```bash
-   cd backend
-   ```
+### Frontend
+```bash
+cd frontend
+npm install
+npm run dev                       # http://localhost:5173
+```
 
-2. **Create and activate a virtual environment**:
-   ```bash
-   python -m venv venv
-   # On Windows:
-   .\venv\Scripts\activate
-   # On macOS/Linux:
-   source venv/bin/activate
-   ```
+| URL | What it is |
+|---|---|
+| `/` | Store — pick a customer tier and a product |
+| `/negotiate/:id` | Shopper negotiation view |
+| `/demo` | **Engine Inspector** — chat + live engine trace (dev only) |
+| `/dashboard` | Merchant control panel (discounts, persona, analytics) |
+| `/widget` | Embeddable widget (iframe) |
 
-3. **Install dependencies**:
-   ```bash
-   pip install -r requirements.txt
-   ```
-
-4. **Configure environment variables**:
-   Create a `.env` file in the `backend/` directory:
-   ```env
-   LLM_PROVIDER=openai            # anthropic | openai | ollama
-   LLM_MODEL=gpt-4o               # model tag
-   OPENAI_API_KEY=your_openai_key
-   REDIS_URL=redis://localhost:6379/0
-   SESSION_TTL_SECONDS=3600
-   APP_ENV=development
-   CORS_ORIGINS=http://localhost:5173
-   ```
-
-5. **Start the FastAPI server**:
-   ```bash
-   uvicorn main:app --reload
-   ```
-   The backend will be running at `http://127.0.0.1:8000`.
-
----
-
-### Frontend Setup
-
-1. **Navigate to the frontend directory**:
-   ```bash
-   cd frontend
-   ```
-
-2. **Install node dependencies**:
-   ```bash
-   npm install
-   ```
-
-3. **Start the Vite development server**:
-   ```bash
-   npm run dev
-   ```
-   The frontend will be running at `http://localhost:5173`.
+The frontend calls `/api/v1/...` relative URLs; Vite proxies them to `localhost:8000` (see `vite.config.js`). Set `VITE_API_URL` to point elsewhere.
 
 ---
 
@@ -189,13 +157,16 @@ negotiation/
 2. **Validation**: The pricing validator checks the proposed offer against:
    - The product's list price and hard floor.
    - The user's loyalty discount boost (configured by their VIP/Silver/Gold tier profile).
-   - The current round count (concluding negotiation sessions after 5 rounds to prevent exhaustion).
+   - The current round count (after `max_rounds` the floor becomes the final offer).
+   - The current ask: the seller's price never goes up, and a buyer never pays more than a price already offered.
 3. **LLM Ingestion**: The validator's verdict (`ACCEPT`, `COUNTER`, etc.) and the computed counter-offer are injected into the LLM system prompt. The LLM's only task is to package this verdict into a natural, persuasive response.
+4. **Output Guard**: Every dollar amount in the LLM's reply is checked against the engine-approved prices. Any stray number → the reply is replaced by a deterministic template.
 
 ---
 
 ## 🧪 Running Tests
-You can run backend unit tests via `pytest` (ensure you are inside the `backend` folder with your virtual environment activated):
+From `backend/` with the virtualenv active:
 ```bash
 pytest
 ```
+Tests are hermetic (`tests/conftest.py` forces `LLM_PROVIDER=none` and `REDIS_URL=memory://`): no network, no Redis, no API key needed.

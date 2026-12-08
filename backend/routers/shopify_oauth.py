@@ -79,8 +79,8 @@ async def shopify_install(shop: str):
     # Generate CSRF state token and store it temporarily in Redis
     state = secrets.token_urlsafe(32)
     store = get_store()
-    if store._client:
-        await store._client.setex(f"{_STATE_KEY_PREFIX}{state}", _STATE_TTL, shop)
+    if store.redis:
+        await store.redis.setex(f"{_STATE_KEY_PREFIX}{state}", _STATE_TTL, shop)
 
     redirect_uri = f"{settings.app_public_url}/shopify/callback"
 
@@ -127,12 +127,12 @@ async def shopify_callback(
 
     # 2. Validate CSRF state token
     store = get_store()
-    if store._client and state:
-        expected_shop = await store._client.get(f"{_STATE_KEY_PREFIX}{state}")
+    if store.redis and state:
+        expected_shop = await store.redis.get(f"{_STATE_KEY_PREFIX}{state}")
         if not expected_shop or expected_shop != shop:
             logger.warning("Shopify callback: invalid state for shop=%s", shop)
             raise HTTPException(status_code=403, detail="Invalid or expired state parameter")
-        await store._client.delete(f"{_STATE_KEY_PREFIX}{state}")
+        await store.redis.delete(f"{_STATE_KEY_PREFIX}{state}")
     elif not settings.is_dev:
         # In production, state is mandatory
         raise HTTPException(status_code=403, detail="Missing state parameter")
@@ -141,8 +141,8 @@ async def shopify_callback(
     access_token = await _exchange_code_for_token(shop, code)
 
     # 4. Store token in Redis (permanent — survives server restarts)
-    if store._client:
-        await store._client.set(
+    if store.redis:
+        await store.redis.set(
             f"{_TOKEN_KEY_PREFIX}{shop}",
             json.dumps({"access_token": access_token, "shop": shop}),
         )
@@ -187,8 +187,8 @@ async def shopify_uninstall(request: Request):
 
     # Clean up Redis token
     store = get_store()
-    if store._client:
-        await store._client.delete(f"{_TOKEN_KEY_PREFIX}{shop}")
+    if store.redis:
+        await store.redis.delete(f"{_TOKEN_KEY_PREFIX}{shop}")
 
     # Deregister adapter
     registry = get_registry()
@@ -212,14 +212,14 @@ async def restore_shopify_adapters_from_redis() -> int:
     registry = get_registry()
     count    = 0
 
-    if not store._client:
+    if not store.redis:
         return 0
 
     try:
         # Scan for all stored Shopify tokens
-        keys = await store._client.keys(f"{_TOKEN_KEY_PREFIX}*")
+        keys = await store.redis.keys(f"{_TOKEN_KEY_PREFIX}*")
         for key in keys:
-            raw = await store._client.get(key)
+            raw = await store.redis.get(key)
             if not raw:
                 continue
             data         = json.loads(raw)

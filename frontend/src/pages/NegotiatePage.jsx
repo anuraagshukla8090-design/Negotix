@@ -127,7 +127,7 @@ export default function NegotiatePage() {
         </header>
 
         {/* Main content */}
-        <div style={{
+        <div className="negotiate-grid" style={{
           flex:    1,
           display: 'grid',
           gridTemplateColumns: '340px 1fr',

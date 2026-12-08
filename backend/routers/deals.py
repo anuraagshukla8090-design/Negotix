@@ -13,6 +13,7 @@ from core.session_store import SessionStore, get_store
 from core.auth import get_merchant, MerchantContext
 from adapters.registry import AdapterRegistry, get_registry
 from adapters.base import OrderCreationError
+from core.pricing_validator import effective_floor
 
 logger = logging.getLogger(__name__)
 router = APIRouter(tags=["deals"])
@@ -56,9 +57,19 @@ async def confirm_deal(
     if session.deal_price is None:
         raise HTTPException(status_code=500, detail="Deal price not set on session")
 
-    # Final price safety check (belt-and-suspenders)
-    floor = session.product.pricing.absolute_min_price
-    if session.deal_price < floor:
+    # Idempotency: a double-click or a client retry must not create a second
+    # order. If this session was already confirmed, return the same result.
+    if session.confirmation_code:
+        logger.info("confirm-deal replay: session=%s code=%s", session.session_id, session.confirmation_code)
+        return _confirmation(session)
+
+    # Final price safety check (belt-and-suspenders). Uses the same
+    # loyalty-aware floor as the engine — so a VIP's legitimately lower price
+    # is not rejected at the very last step.
+    floor, _ = effective_floor(
+        session.product.pricing, session.user.loyalty.loyalty_discount_boost_pct,
+    )
+    if session.deal_price < floor - 0.005:
         logger.error(
             "PRICE VIOLATION: session=%s deal_price=%.2f floor=%.2f",
             session.session_id, session.deal_price, floor,
@@ -74,7 +85,7 @@ async def confirm_deal(
         raise HTTPException(status_code=500, detail="Platform adapter unavailable")
 
     try:
-        confirmation_code = await adapter.confirm_order(
+        session.confirmation_code = await adapter.confirm_order(
             user        = session.user,
             product     = session.product,
             final_price = session.deal_price,
@@ -83,14 +94,20 @@ async def confirm_deal(
     except OrderCreationError as e:
         raise HTTPException(status_code=422, detail=str(e))
 
+    await store.save_session(session)
+
+    logger.info(
+        "Deal confirmed: session=%s code=%s price=%.2f",
+        session.session_id, session.confirmation_code, session.deal_price,
+    )
+    return _confirmation(session)
+
+
+def _confirmation(session) -> DealConfirmation:
     list_price   = session.product.pricing.list_price
     deal_price   = session.deal_price
     discount_pct = round(((list_price - deal_price) / list_price) * 100, 2)
-
-    logger.info(
-        "Deal confirmed: session=%s code=%s price=%.2f discount=%.1f%%",
-        session.session_id, confirmation_code, deal_price, discount_pct,
-    )
+    confirmation_code = session.confirmation_code
 
     return DealConfirmation(
         session_id        = session.session_id,

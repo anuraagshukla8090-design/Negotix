@@ -16,6 +16,7 @@ from core.llm_client import get_llm_client
 from core.session_store import SessionStore, get_store
 from adapters.registry import AdapterRegistry, get_registry
 from core.auth import get_merchant, MerchantContext
+from core.config import settings
 from adapters.base import ProductNotFoundError, UserNotFoundError, NegotiationDisabledError
 
 logger = logging.getLogger(__name__)
@@ -102,6 +103,9 @@ async def chat(
         ),
         is_terminal  = result.session.is_terminal,
         round_count  = result.session.round_count,
+        # The trace includes the private price floor, so it is only exposed in
+        # development — it powers the /demo "Engine Inspector" page.
+        metadata     = {"engine_trace": result.trace} if settings.is_dev else {},
     )
 
 
@@ -229,11 +233,11 @@ async def _emit_event(store: SessionStore, result, merchant_id: str, body) -> No
                               else "turn",
             state_after     = session.state,
             round_count     = session.round_count,
-            offered_price   = result.validated_price,
+            offered_price   = result.offered_price,
             validated_price = result.validated_price,
             discount_pct    = result.discount_pct,
             loyalty_tier    = session.user.loyalty.tier.value,
         )
         await store.emit_event(event)
     except Exception as exc:
-        logger.warning("_emit_event failed (non-fatal): %s", exc)
+        logger.warning("_emit_event failed (non-fatal): %s", exc)

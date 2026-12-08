@@ -13,7 +13,6 @@ Endpoints:
   GET  /merchant/analytics/summary   — acceptance rate, avg discount, etc.
 """
 from __future__ import annotations
-import json
 import logging
 
 from fastapi import APIRouter, HTTPException, Depends, Security
@@ -21,6 +20,7 @@ from pydantic import BaseModel, Field
 
 from core.auth import get_merchant, MerchantContext
 from core.session_store import SessionStore, get_store
+from core.merchant_config import load_product_config, product_config_key, settings_key
 from adapters.registry import AdapterRegistry, get_registry
 
 logger = logging.getLogger(__name__)
@@ -120,11 +120,11 @@ async def update_product_config(
     Set negotiation configuration for a specific product.
     Config is stored in Redis and read by the Shopify adapter on every get_product() call.
     """
-    if not store._client:
+    if not store.redis:
         raise HTTPException(status_code=503, detail="Store unavailable")
 
-    key = _product_config_key(merchant.merchant_id, product_id)
-    await store._client.set(key, body.model_dump_json())
+    key = product_config_key(merchant.merchant_id, product_id)
+    await store.redis.set(key, body.model_dump_json())
 
     logger.info(
         "Product config updated: merchant=%s product=%s discount=%.0f%% enabled=%s",
@@ -152,11 +152,11 @@ async def update_merchant_settings(
     store:    SessionStore    = Depends(store_dep),
 ):
     """Update merchant's agent persona and tone settings."""
-    if not store._client:
+    if not store.redis:
         raise HTTPException(status_code=503, detail="Store unavailable")
 
-    key = _settings_key(merchant.merchant_id)
-    await store._client.set(key, body.model_dump_json())
+    key = settings_key(merchant.merchant_id)
+    await store.redis.set(key, body.model_dump_json())
 
     logger.info(
         "Merchant settings updated: merchant=%s agent_name=%s tone=%s",
@@ -238,40 +238,20 @@ async def get_analytics_summary(
 
 # ── Private helpers ───────────────────────────────────────────────────────────
 
-def _product_config_key(merchant_id: str, product_id: str) -> str:
-    return f"merchant:config:{merchant_id}:product:{product_id}"
-
-def _settings_key(merchant_id: str) -> str:
-    return f"merchant:settings:{merchant_id}"
-
-
-async def _get_product_config(
-    store: SessionStore,
-    merchant_id: str,
-    product_id: str,
-) -> dict:
-    """Return product negotiation config from Redis, or defaults."""
-    defaults = ProductConfig().model_dump()
-    if not store._client:
-        return defaults
-    try:
-        raw = await store._client.get(_product_config_key(merchant_id, product_id))
-        if raw:
-            return json.loads(raw)
-    except Exception:
-        pass
-    return defaults
+async def _get_product_config(store: SessionStore, merchant_id: str, product_id: str) -> dict:
+    """Product negotiation config, or ProductConfig defaults."""
+    d = ProductConfig()
+    return await load_product_config(
+        merchant_id, product_id, max_discount_pct=d.max_discount_pct, max_rounds=d.max_rounds,
+    )
 
 
-async def _get_merchant_settings(
-    store: SessionStore,
-    merchant_id: str,
-) -> MerchantSettings:
-    """Return merchant settings from Redis, or defaults."""
-    if not store._client:
+async def _get_merchant_settings(store: SessionStore, merchant_id: str) -> MerchantSettings:
+    """Merchant persona settings, or defaults."""
+    if not store.redis:
         return MerchantSettings()
     try:
-        raw = await store._client.get(_settings_key(merchant_id))
+        raw = await store.redis.get(settings_key(merchant_id))
         if raw:
             return MerchantSettings.model_validate_json(raw)
     except Exception:

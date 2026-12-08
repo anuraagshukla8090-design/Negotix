@@ -17,6 +17,7 @@ import redis.asyncio as aioredis
 
 from schemas.internal import NegotiationSession, NegotiationEvent
 from core.config import settings
+from core.memory_store import InMemoryRedis
 
 logger = logging.getLogger(__name__)
 
@@ -38,23 +39,51 @@ class SessionStore:
     def __init__(self, redis_url: str, ttl: int):
         self._redis_url = redis_url
         self._ttl       = ttl
-        self._client: Optional[aioredis.Redis] = None
+        self._client: Optional[aioredis.Redis | InMemoryRedis] = None
+        self.backend    = "disconnected"   # "redis" | "memory" | "disconnected"
+
+    @property
+    def redis(self):
+        """The key-value client (real Redis or the in-memory stand-in). None until connect()."""
+        return self._client
 
     async def connect(self) -> None:
-        self._client = aioredis.from_url(
+        """
+        Connect to Redis. In development, if Redis isn't reachable, fall back to
+        an in-memory store so the app still runs with zero setup. In staging /
+        production a missing Redis is a hard startup error (fail fast).
+        """
+        if self._redis_url.startswith("memory://"):
+            self._use_memory("REDIS_URL=memory://")
+            return
+
+        client = aioredis.from_url(
             self._redis_url,
             encoding="utf-8",
             decode_responses=True,
+            socket_connect_timeout=2,
         )
         try:
-            await self._client.ping()
-            logger.info("Redis connected: %s", self._redis_url)
+            await client.ping()
         except Exception as exc:
+            await client.aclose()
+            if settings.is_dev:
+                self._use_memory(f"Redis unreachable at {self._redis_url!r} ({exc})")
+                return
             raise RuntimeError(
                 f"Cannot connect to Redis at {self._redis_url!r}. "
                 "Make sure Redis is running (e.g. `redis-server` or `docker run -p 6379:6379 redis`). "
                 f"Original error: {exc}"
             ) from exc
+
+        self._client = client
+        self.backend = "redis"
+        logger.info("Redis connected: %s", self._redis_url)
+
+    def _use_memory(self, reason: str) -> None:
+        logger.warning("%s — using in-memory session store (data is lost on restart).", reason)
+        self._client = InMemoryRedis()
+        self.backend = "memory"
 
     async def disconnect(self) -> None:
         if self._client:

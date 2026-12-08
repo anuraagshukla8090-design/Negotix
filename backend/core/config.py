@@ -18,7 +18,8 @@ class Settings(BaseSettings):
     )
 
     # ── LLM ───────────────────────────────────────────────────
-    llm_provider: Literal["anthropic", "openai", "openrouter", "ollama"] = "anthropic"
+    # "none" = no LLM: deterministic template replies (great for demos and tests)
+    llm_provider: Literal["anthropic", "openai", "openrouter", "ollama", "none"] = "anthropic"
     llm_model: str = "claude-opus-4-5"
 
     anthropic_api_key: str = ""

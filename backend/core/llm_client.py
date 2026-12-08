@@ -119,39 +119,64 @@ class OllamaClient(BaseLLMClient):
 # ── Factory ───────────────────────────────────────────────────────────────────
 
 _client: Optional[BaseLLMClient] = None
+_resolved = False
 
-def get_llm_client() -> BaseLLMClient:
-    """Singleton. Returns the configured LLM client."""
-    global _client
-    if _client is not None:
+
+def get_llm_client() -> Optional[BaseLLMClient]:
+    """
+    Singleton. Returns the configured LLM client, or None for template mode.
+
+    None means "no LLM": the engine answers with deterministic templates.
+    That happens when LLM_PROVIDER=none, or — in development only — when the
+    chosen provider has no API key, so the demo runs with zero configuration.
+    In staging/production a missing key is a hard error (fail fast).
+    """
+    global _client, _resolved
+    if _resolved:
         return _client
 
     provider = settings.llm_provider
     model    = settings.llm_model
 
+    try:
+        _client = _build_client(provider, model)
+    except _MissingKey as exc:
+        if not settings.is_dev:
+            raise RuntimeError(str(exc)) from exc
+        logger.warning("%s — using template replies (development mode).", exc)
+        _client = None
+
+    _resolved = True
+    logger.info("LLM mode: %s", f"{provider}/{model}" if _client else "template (no LLM)")
+    return _client
+
+
+class _MissingKey(Exception):
+    pass
+
+
+def _build_client(provider: str, model: str) -> Optional[BaseLLMClient]:
+    if provider == "none":
+        return None
+
     if provider == "anthropic":
         if not settings.anthropic_api_key:
-            raise RuntimeError("ANTHROPIC_API_KEY is not set")
-        _client = AnthropicClient(settings.anthropic_api_key, model)
+            raise _MissingKey("ANTHROPIC_API_KEY is not set")
+        return AnthropicClient(settings.anthropic_api_key, model)
 
-    elif provider == "openai":
+    if provider == "openai":
         if not settings.openai_api_key:
-            raise RuntimeError("OPENAI_API_KEY is not set")
-        _client = OpenAIClient(settings.openai_api_key, model)
+            raise _MissingKey("OPENAI_API_KEY is not set")
+        return OpenAIClient(settings.openai_api_key, model)
 
-    elif provider == "openrouter":
+    if provider == "openrouter":
         # OpenRouter is OpenAI-compatible — reuses OpenAIClient with a different base URL.
-        # Uses OPENROUTER_API_KEY; falls back to OPENAI_API_KEY for convenience.
         key = settings.openrouter_api_key or settings.openai_api_key
         if not key:
-            raise RuntimeError("OPENROUTER_API_KEY (or OPENAI_API_KEY) is not set")
-        _client = OpenAIClient(key, model, base_url=settings.openrouter_base_url)
+            raise _MissingKey("OPENROUTER_API_KEY (or OPENAI_API_KEY) is not set")
+        return OpenAIClient(key, model, base_url=settings.openrouter_base_url)
 
-    elif provider == "ollama":
-        _client = OllamaClient(settings.ollama_base_url, model)
+    if provider == "ollama":
+        return OllamaClient(settings.ollama_base_url, model)
 
-    else:
-        raise RuntimeError(f"Unknown LLM_PROVIDER: {provider!r}")
-
-    logger.info("LLM client initialized: provider=%s model=%s", provider, model)
-    return _client
+    raise RuntimeError(f"Unknown LLM_PROVIDER: {provider!r}")

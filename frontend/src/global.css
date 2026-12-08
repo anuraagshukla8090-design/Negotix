@@ -36,3 +36,8 @@ body {
 ::-webkit-scrollbar { width: 6px; }
 ::-webkit-scrollbar-track { background: transparent; }
 ::-webkit-scrollbar-thumb { background: var(--ink-ghost); border-radius: 3px; }
+
+/* Negotiate page: stack product panel above chat on small screens */
+@media (max-width: 820px) {
+  .negotiate-grid { grid-template-columns: 1fr !important; padding: 16px !important; }
+}

@@ -34,6 +34,8 @@ from adapters.shopify.mapper import (
 )
 from schemas.internal import Product, UserContext
 from core.config import settings
+from core.merchant_config import load_product_config
+from core.pricing_validator import effective_floor
 
 logger = logging.getLogger(__name__)
 
@@ -181,7 +183,7 @@ class ShopifyAdapter(BaseAdapter):
             )
 
         # Price floor check (belt-and-suspenders — engine already checked this)
-        floor = product.pricing.absolute_min_price
+        floor, _ = effective_floor(product.pricing, user.loyalty.loyalty_discount_boost_pct)
         if final_price < floor:
             raise OrderCreationError(
                 f"Price ${final_price:.2f} is below minimum ${floor:.2f}"
@@ -284,32 +286,7 @@ class ShopifyAdapter(BaseAdapter):
         return f"{_CODE_PREFIX}-{session_tag}-{random_tag}"
 
     async def _get_product_config(self, product_id: str) -> dict:
-        """
-        Load per-product negotiation config from Redis.
-        Returns: { max_discount_pct, negotiation_enabled, max_rounds }
-        Falls back to adapter-level defaults if not configured.
-
-        Config key: merchant:config:{merchant_id}:product:{product_id}
-        This is set by the merchant control panel.
-        """
-        defaults = {
-            "max_discount_pct":    self._max_discount_pct,
-            "negotiation_enabled": True,
-            "max_rounds":          4,
-        }
-        try:
-            from core.session_store import get_store
-            import json
-            store = get_store()
-            if store._client is None:
-                return defaults
-            key = f"merchant:config:{self._merchant_id}:product:{product_id}"
-            raw = await store._client.get(key)
-            if raw:
-                saved = json.loads(raw)
-                defaults["max_discount_pct"]    = float(saved.get("max_discount_pct",    defaults["max_discount_pct"]))
-                defaults["negotiation_enabled"] = bool(saved.get("negotiation_enabled",  defaults["negotiation_enabled"]))
-                defaults["max_rounds"]           = int(saved.get("max_rounds",            defaults["max_rounds"]))
-        except Exception:
-            pass
-        return defaults
+        """Per-product config set in the merchant control panel (falls back to adapter defaults)."""
+        return await load_product_config(
+            self._merchant_id, product_id, max_discount_pct=self._max_discount_pct,
+        )
