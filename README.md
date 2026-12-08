@@ -97,6 +97,16 @@ negotiation/
 
 ## ⚙️ Getting Started
 
+### Quick start (Windows, one command)
+```powershell
+.\start.ps1
+```
+Starts the backend and frontend together and opens the Engine Inspector (`/demo`). `Ctrl+C` stops both.
+The first run also creates the virtualenv, installs dependencies and creates `backend\.env`.
+If PowerShell blocks scripts, run `powershell -ExecutionPolicy Bypass -File .\start.ps1` instead.
+
+The manual steps below do the same thing by hand (and work on macOS/Linux).
+
 ### Prerequisites
 - **Python 3.10+** and **Node.js 18+**
 - Optional: **Redis** (otherwise an in-memory store is used in development)
